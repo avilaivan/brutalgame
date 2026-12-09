@@ -11,6 +11,9 @@
 //    SECRET=otra-clave         firma de los tokens anti-trampa (definila: si cambia, las partidas en curso se invalidan)
 //    MIN_SEC=35                tiempo mínimo aceptado. Nunca baja del mínimo físico que se calcula con el nivel.
 //    DATA_DIR=./data           carpeta de los datos (los tests usan una temporal)
+//    TRUST_PROXY=1             SOLO si el servidor está detrás de un proxy (Render, Railway, nginx): usa la IP
+//                              que agrega el proxy. Sin proxy NO lo actives: cualquiera podría inventar su IP.
+//    PUBLIC_ORIGIN=https://...  dirección pública del juego (para la vista previa del link)
 //
 //  Los datos se guardan en data/players.json (un jugador por Instagram) y data/scores.json
 //  (historial: una línea por partida terminada).
@@ -44,10 +47,15 @@ const CLOCK_TOL = 3000;    // diferencia máxima entre el reloj del juego y el d
 const COUNT_MAX = 4500;    // máximo entre que se pide el token (empieza la cuenta) y el "¡YA!": 4 beats + latencia
 const TOKEN_TTL = 15 * 60 * 1000; // una partida dura 3 min como mucho; el resto es margen para reintentos
 const MAX_BODY = 2048;     // bytes: los pedidos del juego pesan menos de 400
+const MAX_SCORE_BODY = 160 * 1024; // el envío del tiempo lleva el recorrido (30 muestras por segundo)
+const TRUST_PROXY = process.env.TRUST_PROXY === '1';
+const PUBLIC_ORIGIN = (process.env.PUBLIC_ORIGIN || '').replace(/\/+$/, '');
+const TEST_MODE = !!process.env.TEST_MODE;
 
 // ---------- mínimo físico: se calcula con el nivel real (js/core.js + js/level.js) ----------
 // Recorrido completo a la velocidad máxima posible (dash en FIEBRE) + la entrada del jefe
 // + vaciarle la vida disparando siempre al punto débil (doble daño) a la cadencia máxima.
+let LEVEL = null; // nivel real (para revisar el recorrido de cada partida)
 function levelLimits() {
   try {
     const ctx = { console }; ctx.window = ctx; vm.createContext(ctx);
@@ -58,6 +66,18 @@ function levelLimits() {
     const bossF = C.BOSS.HP / ((2 * C.SHOT_DMG) / C.SHOT_COOLDOWN);
     // B-Coins posibles: las del nivel + 10 por MEGA + 2 por enemigo vencido + 40 del jefe (+ margen)
     const coins = L.coins.length + 10 * L.items.filter((i) => i.type === 'mega').length + 2 * L.enemies.length + 40 + 30;
+    const T = ctx.NV.T;
+    const tile = (x, y) => { const tx = Math.floor(x / 16), ty = Math.floor(y / 16); return tx >= 0 && tx < L.w && ty >= 0 && ty < L.h ? L.t[ty * L.w + tx] : 0; };
+    const run = C.RUN * C.FEVER_SPEED, vmax = C.DASH_SPEED * C.FEVER_SPEED;
+    LEVEL = { L, solid: (x, y) => tile(x, y) === T.SOLID,
+      // parado en el piso: los pies justo en el borde de arriba de un bloque
+      ground: (x, y) => (y + 34) % 16 === 0 && [x + 2, x + 7, x + 12].some((fx) => { const v = tile(fx, y + 34); return v === T.SOLID || v === T.CRATE || v === T.ONEWAY || v === T.GATE; }),
+      vmax, run,
+      // en el piso solo se supera la velocidad de correr con un dash, y el dash gasta energía:
+      // energía por píxel "de más" y recarga por muestra (los valores más generosos: en FIEBRE)
+      dashCostPx: C.DASH_COST / (C.DASH_FRAMES * (vmax - run)), regen: C.DASH_REGEN * 1.8 * 2,
+      // en el aire: saltar con el dash apretado da 85 % de la velocidad del dash gratis; más que eso solo con un dash en el aire
+      air: C.DASH_SPEED * 0.85 * C.FEVER_SPEED, airCostPx: C.DASH_COST / (C.DASH_FRAMES * (vmax - C.DASH_SPEED * 0.85 * C.FEVER_SPEED)), startX: L.checkpoints[0].x, arenaX: L.arena.x0, arenaMin: (introF + bossF) / 2 };
     return { minMs: Math.floor(((runF + introF + bossF) / 60) * 1000), coins: Math.min(999, coins) };
   } catch (e) {
     console.warn('No se pudo calcular el mínimo del nivel:', e.message);
@@ -66,7 +86,7 @@ function levelLimits() {
 }
 const LIMITS = levelLimits();
 // TEST_MODE=1 (solo los tests automáticos) deja usar un MIN_SEC menor que el físico
-const MIN_MS = Math.max(Math.round(parseFloat(process.env.MIN_SEC || '35') * 1000), process.env.TEST_MODE ? 0 : LIMITS.minMs);
+const MIN_MS = Math.max(Math.round(parseFloat(process.env.MIN_SEC || '35') * 1000), TEST_MODE ? 0 : LIMITS.minMs);
 const MAX_COINS = LIMITS.coins;
 
 const sha = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
@@ -76,8 +96,11 @@ const hmac = (s) => crypto.createHmac('sha256', SECRET).update(s).digest('hex').
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 let scores = [];
 try { scores = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); } catch (e) { scores = []; }
-let players = {};
-try { players = JSON.parse(fs.readFileSync(PL_FILE, 'utf8')); } catch (e) { players = {}; }
+// objeto SIN prototipo: un Instagram como "__proto__" o "constructor" no puede contaminar nada
+let players = Object.create(null);
+try { Object.assign(players, JSON.parse(fs.readFileSync(PL_FILE, 'utf8'))); } catch (e) { /* vacío */ }
+if (!Array.isArray(scores)) scores = [];
+const player = (ig) => (Object.prototype.hasOwnProperty.call(players, ig) ? players[ig] : null);
 function writeJson(file, obj) {
   const tmp = file + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(obj, null, 1));
@@ -92,7 +115,7 @@ const savePlayers = () => writeJson(PL_FILE, players);
 //   así los celulares que ya estaban registrados siguen funcionando sin hacer nada
 // · se borra el playerId de las partidas guardadas. Antes de tocar nada se hace una copia .bak
 (function migrate() {
-  for (const s of scores) if (s.ig && !players[s.ig]) players[s.ig] = { name: s.name, playerId: s.playerId, created: s.date };
+  for (const s of scores) if (s.ig && !player(s.ig)) players[s.ig] = { name: s.name, playerId: s.playerId, created: s.date };
   const need = Object.values(players).some((p) => !p.publicId || 'playerId' in p) || scores.some((s) => 'playerId' in s);
   if (!need) return;
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -113,15 +136,15 @@ function bestPerPlayer() {
     const b = best.get(s.ig);
     if (!b || s.timeMs < b.timeMs || (s.timeMs === b.timeMs && s.coins > b.coins)) best.set(s.ig, s);
   }
-  return [...best.values()].map((s) => Object.assign({}, s, { name: (players[s.ig] && players[s.ig].name) || s.name }))
+  return [...best.values()].map((s) => Object.assign({}, s, { name: (player(s.ig) && player(s.ig).name) || s.name }))
     .sort((a, b) => a.timeMs - b.timeMs || b.coins - a.coins || a.date - b.date);
 }
 const bestOf = (ig) => { let b = 0; for (const s of scores) if (s.ig === ig && (!b || s.timeMs < b)) b = s.timeMs; return b; };
 
 // el jugador se identifica con su Instagram + su secret
 function auth(ig, secret) {
-  const p = players[ig];
-  if (!p || !p.secretHash || typeof secret !== 'string' || !secret || secret.length > 64) return null;
+  const p = player(ig);
+  if (!p || typeof p.secretHash !== 'string' || p.secretHash.length !== 64 || typeof secret !== 'string' || !secret || secret.length > 64) return null;
   return crypto.timingSafeEqual(Buffer.from(p.secretHash, 'hex'), Buffer.from(sha(secret), 'hex')) ? p : null;
 }
 
@@ -136,9 +159,8 @@ function makeToken(ig) {
   return t + '.' + n + '.' + hmac(ig + '|' + t + '|' + n);
 }
 function tokenStart(token, ig) {
-  if (typeof token !== 'string' || token.length > 80) return 0;
+  if (typeof token !== 'string' || !/^\d{13}\.[0-9a-f]{16}\.[0-9a-f]{32}$/.test(token)) return 0;
   const [t, n, sig] = token.split('.');
-  if (!t || !n || !sig || sig.length !== 32) return 0;
   if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(hmac(ig + '|' + t + '|' + n)))) return 0;
   const start = parseInt(t, 10);
   return Date.now() - start <= TOKEN_TTL ? start : -1;
@@ -162,11 +184,54 @@ function checkToken(token, ig, timeMs) {
   return null;
 }
 
+// ---------- recorrido de la partida ----------
+// El juego manda dónde estuvo el personaje 30 veces por segundo ([x, y], o 0 mientras está muerto).
+// Se revisa contra el nivel real: largó en el principio, nunca fue más rápido que el dash en FIEBRE,
+// no atravesó paredes, llegó a la arena y estuvo ahí al menos lo que tarda la pelea más rápida posible.
+// Inventar un recorrido que pase todo esto equivale a jugar perfecto de verdad.
+function checkTrail(tr, timeMs) {
+  if (!LEVEL) return null; // sin el nivel (no debería pasar) no se puede revisar
+  if (!Array.isArray(tr)) return 'Falta el recorrido de la partida';
+  const want = Math.floor((timeMs / 1000) * 30) + 1;
+  if (Math.abs(tr.length - want) > 6) return 'El recorrido no coincide con el tiempo';
+  const V = LEVEL.vmax * 2, CAP = V * 30; // por muestra (2 cuadros), y 1 s de margen acumulado (tirones del celular)
+  const RUN2 = LEVEL.run * 2, AIR2 = LEVEL.air * 2;
+  let first = null, prev = null, budget = CAP, energy = 100, gb = 0, ab = 0, inWall = 0, inArena = 0, alive = 0;
+  for (const s of tr) {
+    if (s === 0) { prev = null; continue; } // muerto: reaparece en el último checkpoint (atrás)
+    if (!Array.isArray(s) || s.length !== 2 || !isInt(s[0], -64, 1e5) || !isInt(s[1], -400, 1e4)) return 'Recorrido inválido';
+    const [x, y] = s; alive++;
+    if (!first) { first = s; if (Math.abs(x - LEVEL.startX) > 48) return 'La partida no empezó en la largada'; }
+    budget = Math.min(CAP, budget + V);
+    if (prev && x > prev[0]) { budget -= x - prev[0]; if (budget < -16) return 'Velocidad imposible'; }
+    energy = Math.min(100, energy + LEVEL.regen);
+    if (prev && y === prev[1] && LEVEL.ground(x, y) && LEVEL.ground(prev[0], prev[1])) {
+      // margen de 3 muestras: un celular lento mueve al personaje a tirones (4 cuadros juntos y después nada)
+      gb = Math.min(RUN2 * 3, gb + RUN2) - Math.max(0, x - prev[0]);
+      if (gb < 0) { energy += gb * LEVEL.dashCostPx; gb = 0; }
+      if (energy < -40) return 'Velocidad imposible en el piso';
+    } else gb = 0;
+    if (prev) {
+      ab = Math.min(AIR2 * 3, ab + AIR2) - Math.max(0, x - prev[0]);
+      if (ab < 0) { energy += ab * LEVEL.airCostPx; ab = 0; }
+      if (energy < -40) return 'Velocidad imposible';
+    } else ab = 0;
+    if (LEVEL.solid(x + 7, y + 17)) inWall++;
+    if (x >= LEVEL.arenaX) inArena++;
+    prev = s;
+  }
+  if (!first || !prev || prev[0] < LEVEL.arenaX) return 'La partida no llegó al jefe';
+  if (inWall > 6 + alive * 0.01) return 'Atravesó paredes';
+  if (!TEST_MODE && inArena < LEVEL.arenaMin * 0.9) return 'La pelea con el jefe es demasiado corta';
+  return null;
+}
+
 // ---------- límite de pedidos (por IP y por jugador) ----------
 // Ojo: en la fiesta muchos celulares salen por la misma IP (Wi-Fi del lugar), por eso los límites por IP son altos.
 const hits = new Map();
+setInterval(() => { const now = Date.now(); for (const [k, h] of hits) if (now - h[h.length - 1] > 60000) hits.delete(k); }, 60000).unref();
 function limited(id, key = '', max = 600) {
-  if (hits.size > 50000) hits.clear();
+  if (hits.size > 200000) hits.clear(); // freno de emergencia contra un ataque de memoria
   const k = key + id, now = Date.now(); const h = (hits.get(k) || []).filter((t) => now - t < 60000);
   h.push(now); hits.set(k, h); return h.length > max;
 }
@@ -179,12 +244,15 @@ const isInt = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
 
 // ---------- respuestas y cabeceras de seguridad ----------
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-function secHeaders(res) {
+function secHeaders(req, res) {
   res.setHeader('Content-Security-Policy', CSP);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
+  if (TRUST_PROXY && req.headers['x-forwarded-proto'] === 'https') res.setHeader('Strict-Transport-Security', 'max-age=15552000');
 }
 // la API es solo para el propio sitio: sin Access-Control-Allow-Origin el navegador bloquea otros orígenes
 function json(res, code, obj) {
@@ -192,11 +260,11 @@ function json(res, code, obj) {
   res.end(JSON.stringify(obj));
 }
 // cuerpo JSON con límite de tamaño: devuelve null si es demasiado grande
-function body(req) {
+function body(req, max = MAX_BODY) {
   return new Promise((ok) => {
-    if (parseInt(req.headers['content-length'] || '0', 10) > MAX_BODY) return ok(null);
+    if (parseInt(req.headers['content-length'] || '0', 10) > max) return ok(null);
     let d = '', big = false;
-    req.on('data', (c) => { if (big) return; d += c; if (d.length > MAX_BODY) { big = true; ok(null); } });
+    req.on('data', (c) => { if (big) return; d += c; if (d.length > max) { big = true; ok(null); } });
     req.on('end', () => { if (big) return; try { const j = JSON.parse(d || '{}'); ok(j && typeof j === 'object' && !Array.isArray(j) ? j : {}); } catch (e) { ok({}); } });
     req.on('error', () => ok(null));
   });
@@ -215,12 +283,12 @@ function serveStatic(req, res, urlPath) {
   if (!PUBLIC.test(p) || !MIME[path.extname(file).toLowerCase()]) { res.writeHead(404); return res.end('No encontrado'); }
   // index.html: la vista previa del link necesita la dirección completa de la imagen
   if (file === path.join(ROOT, 'index.html')) {
-    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').replace(/[^a-zA-Z0-9.:-]/g, '');
-    const proto = req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
+    const host = String((TRUST_PROXY && req.headers['x-forwarded-host']) || req.headers.host || '').replace(/[^a-zA-Z0-9.:-]/g, '');
+    const proto = TRUST_PROXY && req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
     return fs.readFile(file, 'utf8', (err, html) => {
       if (err) { res.writeHead(404); return res.end(); }
       res.writeHead(200, { 'Content-Type': MIME['.html'], 'Cache-Control': 'no-cache' });
-      res.end(html.split('%ORIGIN%').join(proto + '://' + host));
+      res.end(html.split('%ORIGIN%').join(PUBLIC_ORIGIN || proto + '://' + host));
     });
   }
   fs.stat(file, (err, st) => {
@@ -228,9 +296,12 @@ function serveStatic(req, res, urlPath) {
     const type = MIME[path.extname(file).toLowerCase()];
     const range = req.headers.range;
     if (range) {
-      const m = /bytes=(\d*)-(\d*)/.exec(range) || []; let start = m[1] ? parseInt(m[1], 10) : 0; let end = m[2] ? parseInt(m[2], 10) : st.size - 1;
-      if (start >= st.size) { res.writeHead(416, { 'Content-Range': 'bytes */' + st.size }); return res.end(); }
-      end = Math.min(end, st.size - 1);
+      // un Range mal formado (ej. "bytes=100-50") antes tiraba abajo el servidor entero
+      const m = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim());
+      let start, end;
+      if (m && m[1]) { start = parseInt(m[1], 10); end = m[2] ? Math.min(parseInt(m[2], 10), st.size - 1) : st.size - 1; }
+      else if (m && m[2]) { start = Math.max(0, st.size - parseInt(m[2], 10)); end = st.size - 1; } // "bytes=-500": los últimos 500
+      if (!m || !(start <= end) || start >= st.size) { res.writeHead(416, { 'Content-Range': 'bytes */' + st.size }); return res.end(); }
       res.writeHead(206, { 'Content-Type': type, 'Content-Range': `bytes ${start}-${end}/${st.size}`, 'Accept-Ranges': 'bytes', 'Content-Length': end - start + 1 });
       return fs.createReadStream(file, { start, end }).pipe(res);
     }
@@ -242,9 +313,13 @@ function serveStatic(req, res, urlPath) {
 const rankInfo = (ig) => { const list = bestPerPlayer(), rank = list.findIndex((s) => s.ig === ig) + 1; return { rank, total: list.length, best: rank ? list[rank - 1].timeMs : 0 }; };
 
 http.createServer(async (req, res) => {
-  secHeaders(res);
-  const url = new URL(req.url, 'http://x');
-  const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+  secHeaders(req, res);
+  let url;
+  try { url = new URL(req.url, 'http://x'); } catch (e) { res.writeHead(400); return res.end(); }
+  // la IP la pone el proxy (el último salto, que es el confiable); sin proxy, la de la conexión.
+  // Antes se leía siempre X-Forwarded-For: cualquiera inventaba su IP y esquivaba los límites.
+  const fwd = TRUST_PROXY ? String(req.headers['x-forwarded-for'] || '').split(',').pop().trim() : '';
+  const ip = fwd || req.socket.remoteAddress || '';
   if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
   if (!url.pathname.startsWith('/api/')) return serveStatic(req, res, req.url);
   if (limited(ip)) return json(res, 429, { error: 'Demasiados intentos, esperá un minuto' });
@@ -260,13 +335,15 @@ http.createServer(async (req, res) => {
     if (name.length < 2) return json(res, 400, { error: 'Nombre inválido' });
     if (!/^[a-z0-9._]{1,30}$/.test(ig)) return json(res, 400, { error: 'Instagram inválido' });
     if (limited(ig, 'regig:', 10)) return json(res, 429, { error: 'Demasiados intentos, esperá un minuto' });
-    const cur = players[ig];
+    const cur = player(ig);
     if (cur && cur.secretHash) {
       if (!auth(ig, b.secret)) return json(res, 409, { exists: true });
       cur.name = name; savePlayers();
       return json(res, 200, { ok: true, publicId: cur.publicId, bestMs: bestOf(ig), isNew: false });
     }
     if (!cur && !IG_RE.test(ig)) return json(res, 400, { error: 'Instagram inválido' });
+    // tope de jugadores: un ataque con miles de registros falsos no llena el disco (la fiesta tiene cientos)
+    if (!cur && Object.keys(players).length >= 20000) return json(res, 503, { error: 'Registro cerrado, avisale al staff' });
     // nuevo (o liberado por el organizador): se entrega el secret una sola vez
     const secret = crypto.randomBytes(16).toString('hex');
     const p = cur || { publicId: crypto.randomUUID(), created: Date.now() };
@@ -295,7 +372,7 @@ http.createServer(async (req, res) => {
 
   if (url.pathname === '/api/score' && req.method === 'POST') {
     if (limited(ip, 'score:', 120)) return json(res, 429, { error: 'Demasiados intentos, esperá un minuto' });
-    const b = await body(req); if (!b) return tooBig(req, res);
+    const b = await body(req, MAX_SCORE_BODY); if (!b) return tooBig(req, res);
     const ig = igOf(b.ig), hero = b.hero, timeMs = b.timeMs, coins = b.coins, deaths = b.deaths;
     const pl = auth(ig, b.secret);
     if (!pl) return json(res, 403, { error: 'Ese Instagram no está registrado en este dispositivo' });
@@ -310,6 +387,9 @@ http.createServer(async (req, res) => {
     if (!isInt(timeMs, MIN_MS, MAX_MS)) return json(res, 400, { error: 'Tiempo inválido' });
     if (!isInt(coins, 0, MAX_COINS) || !isInt(deaths, 0, 999)) return json(res, 400, { error: 'Datos de la partida inválidos' });
     const tErr = checkToken(b.token, ig, timeMs); if (tErr) return json(res, 400, { error: tErr });
+    // (los tests automáticos pueden omitir el recorrido; el juego real siempre lo manda)
+    const rErr = TEST_MODE && b.trail === undefined ? null : checkTrail(b.trail, timeMs);
+    if (rErr) { console.log(`[${new Date().toLocaleTimeString()}] rechazado @${ig}: ${rErr}`); return json(res, 400, { error: rErr }); }
     const prevBest = bestOf(ig);
     usedTokens.add(b.token); runs.delete(b.token);
     scores.push({ name: pl.name, ig, hero, timeMs, coins, deaths, date: Date.now(), token: b.token, ip: sha(ip).slice(0, 10) });
@@ -322,20 +402,21 @@ http.createServer(async (req, res) => {
   // ranking público: sin Instagram ni secretos; "id" es el publicId (para marcar tu fila)
   if (url.pathname === '/api/ranking') {
     const n = Math.max(1, Math.min(100, parseInt(url.searchParams.get('limit') || '10', 10) || 10));
-    const list = bestPerPlayer().slice(0, n).map((s) => ({ name: s.name, hero: s.hero, timeMs: s.timeMs, coins: s.coins, id: players[s.ig] ? players[s.ig].publicId : null }));
+    const list = bestPerPlayer().slice(0, n).map((s) => ({ name: s.name, hero: s.hero, timeMs: s.timeMs, coins: s.coins, id: player(s.ig) ? player(s.ig).publicId : null }));
     return json(res, 200, { ranking: list });
   }
 
   // ---------- panel de administración (incluye Instagram) ----------
   if (url.pathname === '/api/admin' || url.pathname === '/api/admin/release') {
     // la clave va en un header (no en la URL, que queda en historiales y logs); máx. 10 intentos por minuto
-    if (limited(ip, 'admin:', 10)) return json(res, 429, { error: 'Demasiados intentos, esperá un minuto' });
-    if (!safeEq(req.headers['x-admin-key'] || '', ADMIN_KEY)) return json(res, 401, { error: 'Clave incorrecta' });
+    // + tope GLOBAL de claves equivocadas (aunque el atacante cambie de IP): 30 por minuto
+    if (limited(ip, 'admin:', 10) || (hits.get('adminbad:') || []).filter((t) => Date.now() - t < 60000).length >= 30) return json(res, 429, { error: 'Demasiados intentos, esperá un minuto' });
+    if (!safeEq(req.headers['x-admin-key'] || '', ADMIN_KEY)) { limited('', 'adminbad:', 30); return json(res, 401, { error: 'Clave incorrecta' }); }
     // liberar un Instagram (el dueño cambió de celular): el próximo que lo registre recibe un secret nuevo
     if (url.pathname === '/api/admin/release') {
       if (req.method !== 'POST') return json(res, 405, { error: 'Usá POST' });
       const b = await body(req); if (!b) return tooBig(req, res);
-      const ig = igOf(b.ig), p = players[ig];
+      const ig = igOf(b.ig), p = player(ig);
       if (!p) return json(res, 404, { error: 'No existe ese Instagram' });
       delete p.secretHash; savePlayers();
       console.log(`[${new Date().toLocaleTimeString()}] admin liberó @${ig}`);
@@ -358,6 +439,7 @@ http.createServer(async (req, res) => {
   console.log('  En esta PC:      http://localhost:' + PORT);
   for (const ifs of Object.values(os.networkInterfaces())) for (const i of ifs || []) if (i.family === 'IPv4' && !i.internal) console.log('  En el celular:   http://' + i.address + ':' + PORT + '   (mismo Wi-Fi)');
   console.log('  Panel admin:     http://localhost:' + PORT + '/admin.html   (clave: ' + (process.env.ADMIN_KEY ? '******' : ADMIN_KEY + '  <- al azar, definí ADMIN_KEY para fijarla') + ')');
+  if (process.env.ADMIN_KEY && ADMIN_KEY.length < 12) console.log('  Aviso: ADMIN_KEY es corta, usá al menos 12 caracteres al azar');
   if (!process.env.SECRET) console.log('  Aviso: definí SECRET para que las partidas en curso sobrevivan a un reinicio');
   console.log('  Tiempo mínimo aceptado: ' + (MIN_MS / 1000).toFixed(1) + ' s (mínimo físico del nivel: ' + (LIMITS.minMs / 1000).toFixed(1) + ' s)');
   console.log('  Partidas guardadas: ' + scores.length + '\n');

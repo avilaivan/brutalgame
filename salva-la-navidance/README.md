@@ -109,16 +109,29 @@ Entrada: alarma, presentación **VS** y cae del cielo sobre su tarima. Ataca al 
 
 ## 4. Publicarlo para la fiesta
 
-**Opción A: servidor propio (recomendada).** Subí la carpeta a cualquier servicio que corra Node (Render, Railway, Fly.io o un VPS) con el comando `npm start` y la variable `ADMIN_KEY`. Después hacés el QR con esa dirección.
+**Opción A: servidor propio (recomendada).** Subí la carpeta a cualquier servicio que corra Node (Render, Railway, Fly.io o un VPS) con el comando `npm start` y estas variables. Después hacés el QR con esa dirección.
+
+| Variable | Para qué |
+|---|---|
+| `ADMIN_KEY` | clave del panel admin: 12 caracteres o más, al azar |
+| `SECRET` | firma los tokens de las partidas (otra clave larga al azar) |
+| `TRUST_PROXY=1` | **solo** si el servicio pone un proxy adelante (Render, Railway, Fly.io, nginx): así el límite de intentos usa la IP real. En una PC o VPS sin proxy NO la pongas: cualquiera podría inventar su IP |
+| `PUBLIC_ORIGIN` | la dirección pública del juego (`https://...`), para la vista previa del link |
 
 **Opción B: hosting estático + Supabase.** Si lo subís a Netlify, Vercel o GitHub Pages (que no corren `server.js`):
 1. Creá un proyecto en supabase.com y ejecutá `supabase.sql` completo en el SQL Editor (crea la tabla `players`, con el Instagram como clave única, y las funciones de registro y de envío de tiempos).
 2. En `js/core.js` completá `SUPABASE: { url: '...', anonKey: '...' }`.
 3. Los Instagram se ven en Supabase → *Table Editor* → `players`.
 
-> **Anti-trampa:** cada partida recibe un token firmado, atado al Instagram, que vence y se usa una sola vez. El servidor anota con su propio reloj la largada y la llegada, y rechaza tiempos que no coinciden con lo que midió él (±3 s), tiempos por debajo de `MIN_SEC` (35 s por defecto; nunca menos que el mínimo físico que calcula con el nivel, ~29 s), valores imposibles (B-Coins, caídas, personaje) y partidas repetidas. Supabase aplica las mismas reglas desde sus funciones. Igual, a los ganadores conviene pedirles que repitan una partida en persona: nadie puede impedir que un experto programe un bot que juegue de verdad.
+> **Anti-trampa:** cada partida recibe un token firmado, atado al Instagram, que vence y se usa una sola vez. El servidor anota con su propio reloj la largada y la llegada, y rechaza tiempos que no coinciden con lo que midió él (±3 s), tiempos por debajo de `MIN_SEC` (35 s por defecto; nunca menos que el mínimo físico que calcula con el nivel, ~29 s), valores imposibles (B-Coins, caídas, personaje) y partidas repetidas.
 >
-> **Seguridad del servidor:** solo sirve los archivos públicos (`index.html`, `admin.html`, `assets/`, `js/`, `css/`), con cabeceras CSP, `nosniff`, `X-Frame-Options` y sin CORS abierto. `npm test` lo verifica con datos temporales.
+> Además el juego manda el **recorrido** de la partida (dónde estuvo el personaje 30 veces por segundo) y el servidor lo revisa contra el nivel real: que haya largado en el principio, que nunca haya ido más rápido que el dash en FIEBRE, que en el piso no haya corrido más de lo que permite la energía del dash, que no haya atravesado paredes, que haya llegado a la arena y que la pelea con el jefe haya durado al menos lo que dura la más rápida posible. Así se frenan los hacks de velocidad grandes, atravesar paredes, teletransportarse, saltar al jefe o bajarle la vida desde la consola. Un hack chico de velocidad (menos de ~25 %) no se distingue de un jugador muy bueno: para eso están el mínimo de 35 s y la revisión en persona. (Supabase aplica las reglas del token y del reloj, pero todavía **no** revisa el recorrido: para la fiesta usá el servidor propio.)
+>
+> Los atajos de prueba (`?bot`, `?boss`, `?hero`, `?debug`) solo funcionan abriendo el juego en `localhost`, y esas partidas nunca se mandan al ranking.
+>
+> Igual, a los ganadores conviene pedirles que repitan una partida en persona: nadie puede impedir que un experto programe un bot que juegue de verdad.
+>
+> **Seguridad del servidor:** solo sirve los archivos públicos (`index.html`, `admin.html`, `assets/`, `js/`, `css/`), con cabeceras CSP, `nosniff`, `X-Frame-Options`, `Permissions-Policy` y sin CORS abierto. Pedidos mal formados (Range, tokens, JSON) se rechazan sin tirar el servidor; el panel admin tiene tope de intentos por IP y global. `npm test` lo verifica con datos temporales.
 
 ---
 
@@ -152,7 +165,7 @@ tools/video_menu.py   convierte el video transparente del menú en cuadros para 
 tools/arte.py         genera el arte de fondo, tiles y enemigos
 ```
 
-### Atajos para probar
+### Atajos para probar (solo en `localhost`; no cuentan para el ranking)
 - `?hero=ivan` (o `hades`, `matias`): arranca directo jugando.
 - `?hero=ivan&boss=1`: arranca en la puerta del jefe.
 - `?debug`: muestra errores en pantalla.

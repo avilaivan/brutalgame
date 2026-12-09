@@ -140,3 +140,36 @@ test('pedido demasiado grande: 413 (no se cuelga)', async () => {
   const r = await post('/api/register', { name: 'x'.repeat(5000), ig: 'grande' });
   assert.strictEqual(r.status, 413);
 });
+
+// ---------- recorrido de la partida: se revisa contra el nivel real ----------
+// (en TEST_MODE se puede omitir; si se manda, se revisa igual, salvo el tiempo mínimo dentro de la arena)
+const walk = (n, x0 = 104, vx = 2) => Array.from({ length: n }, (_, i) => [x0 + i * vx, 300]);
+test('recorrido: largada falsa, velocidad imposible o cantidad que no coincide con el tiempo: rechazado', async () => {
+  const p = await player('trail');
+  let t = await startGo(p); await sleep(400);
+  assert.match((await score(p, t, 400, { trail: walk(13, 3000) })).error, /largada/);
+  t = await startGo(p); await sleep(400);
+  assert.match((await score(p, t, 400, { trail: walk(13, 104, 400) })).error, /Velocidad imposible/);
+  t = await startGo(p); await sleep(400);
+  assert.match((await score(p, t, 400, { trail: walk(200) })).error, /no coincide/);
+  // hack del dash: 14 px por muestra sostenido (el salto con dash da como mucho ~10,8)
+  t = await startGo(p); await sleep(1400);
+  assert.match((await score(p, t, 1400, { trail: walk(43, 104, 14) })).error, /Velocidad imposible/);
+  t = await startGo(p); await sleep(400);
+  assert.match((await score(p, t, 400, { trail: walk(13) })).error, /no llegó al jefe/);
+  t = await startGo(p); await sleep(400);
+  assert.match((await score(p, t, 400, { trail: 'x' })).error, /recorrido/i);
+});
+
+test('robustez: Range inválido, token raro, Instagram "__proto__" y X-Forwarded-For falso no rompen nada', async () => {
+  assert.strictEqual((await fetch(URL + '/js/core.js', { headers: { Range: 'bytes=100-50' } })).status, 416);
+  assert.strictEqual((await fetch(URL + '/js/core.js', { headers: { Range: 'bytes=-10' } })).status, 206);
+  assert.strictEqual((await post('/api/run/go', { token: '1.a.' + 'ñ'.repeat(32), ig: 'x' })).status, 400);
+  assert.strictEqual((await post('/api/register', { name: 'Hack', ig: '__proto__' })).status, 200);
+  assert.strictEqual((await post('/api/register', { name: 'Hack', ig: 'constructor' })).status, 200);
+  assert.strictEqual((await fetch(URL + '/api/ping')).status, 200);
+  // cambiar la IP inventada no reinicia el límite del panel admin
+  const codes = [];
+  for (let i = 0; i < 12; i++) codes.push((await fetch(URL + '/api/admin', { headers: { 'X-Admin-Key': 'mal', 'X-Forwarded-For': '10.0.0.' + i } })).status);
+  assert.ok(codes.includes(429), codes.join(','));
+});

@@ -3,10 +3,14 @@
 // =====================================================================
 (function () {
   const C = NV.CFG, U = NV.U, IN = NV.Input, FX = NV.FX, A = NV.Audio, X = NV.X, T = NV.T;
-  const params = new URLSearchParams(location.search);
+  // atajos de prueba (?bot, ?boss, ?hero, ?debug): SOLO en la PC de desarrollo. En el sitio publicado se ignoran
+  // (antes cualquiera podía usar el bot o saltar al jefe), y una partida con atajos nunca se manda al ranking.
+  const DEV = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+  const params = DEV ? new URLSearchParams(location.search) : new URLSearchParams();
   const G = { state: 'boot', frame: 0, parts: [], booms: [], texts: [], bullets: [], coins: [], items: [], enemies: [], marks: [],
     camX: 0, camY: 8, shakeT: 0, shakeM: 0, flashT: 0, flashC: '#fff', hitstop: 0, bass: 0, onset: 0, beat: 0, beatPos: 0, phase: 0, lastBeat: -1 };
   NV.G = G;
+  G.cheated = ['bot', 'boss', 'hero'].some((k) => params.has(k));
   G.sfx = (n) => A.sfx(n);
   // con "destellos y temblor" apagado (opciones) no hay sacudidas de cámara ni flashes de pantalla
   G.shake = (m) => { if (!NV.OPT.fx) return; G.shakeM = Math.max(G.shakeM, m); G.shakeT = 12; };
@@ -109,7 +113,10 @@
     G.submit = null;
     // el servidor anota la llegada YA (aunque el envío del tiempo tarde por mala señal)
     const prof = G.profile, tokenP = G.tokenP;
-    tokenP.then((tk) => { NV.DB.finish(tk, prof.ig); return NV.DB.submit({ ig: prof.ig, secret: prof.secret || prof.id, hero: G.heroKey, timeMs: Math.round(time * 1000), coins: G.coinsGot, deaths: G.deaths, token: tk }).then((r) => {
+    // el recorrido (x, y 30 veces por segundo) viaja con el tiempo: el servidor lo revisa contra el nivel
+    const trail = G.ghostRec.map((s) => (s ? [s[0], s[1]] : 0));
+    if (G.cheated) { G.submit = { error: 'Partida de prueba: no cuenta para el ranking' }; G.say('¡NAVIDANCE SALVADA!', { scale: 3, life: 250, sub: U.fmtTime(time), subColor: '#ffffff' }); return; }
+    tokenP.then((tk) => { NV.DB.finish(tk, prof.ig); return NV.DB.submit({ ig: prof.ig, secret: prof.secret || prof.id, hero: G.heroKey, timeMs: Math.round(time * 1000), coins: G.coinsGot, deaths: G.deaths, token: tk, trail }).then((r) => {
       G.submit = r;
       // sin señal el tiempo queda en cola: el récord personal se guarda igual (no se pierde)
       if (better && (!r.error || r.queued)) savePb();
